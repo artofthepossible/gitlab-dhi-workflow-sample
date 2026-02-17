@@ -1,0 +1,323 @@
+# GitLab CI/CD Pipeline - Converted from GitHub Actions
+# Source: .github/workflows/dhi-digestabot.yaml
+# Weekly scheduled pipeline to update DHI base image digests via MR
+#
+# SETUP INSTRUCTIONS:
+# 1. In GitLab project Settings > CI/CD > Schedules, create a schedule:
+#    Description: "DHI Base Image Digest Update"
+#    Interval: "0 0 * * 0"  (weekly on Sundays at midnight UTC)
+#    Target branch: main
+# 2. Set the CI_PIPELINE_SOURCE to "schedule" for the trigger
+#
+# REQUIRED CI/CD VARIABLES (Settings > CI/CD > Variables):
+#   DOCKER_HUB_USERNAME  - Docker Hub username
+#   DOCKER_HUB_TOKEN     - Docker Hub access token with pull permissions
+#   GITLAB_TOKEN         - GitLab personal access token with api + write_repository scopes
+#                          (equivalent to KUFULI_TOKEN in GitHub Actions)
+
+workflow:
+  name: "DHI Base Image Digestabot"
+  rules:
+    # Run on manual trigger (equivalent to workflow_dispatch)
+    - if: $CI_PIPELINE_SOURCE == "web"
+    # Run on schedule (equivalent to cron schedule)
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+variables:
+  # DHI image references tracked by this pipeline
+  DHI_BUILD_IMAGE: "docker.io/demonstrationorg/dhi-temurin:21-jdk-alpine3.21-dev"
+  DHI_RUNTIME_IMAGE: "docker.io/demonstrationorg/dhi-temurin:21-alpine3.22_whale1"
+  # Branch name for the digest update MR
+  UPDATE_BRANCH: "dhi-digestabot"
+  # MR details
+  MR_TITLE: "Update DHI base image digests"
+  MR_DESCRIPTION: |
+    **DHI Base Image Security Update**
+
+    This automated MR updates our DHI (Docker Hardened Images) base image digests to the latest secure versions.
+
+    ## Images Updated
+
+    **Build Stage**: demonstrationorg/dhi-temurin:21-jdk-alpine3.21-dev
+    **Runtime Stage**: demonstrationorg/dhi-temurin:21-alpine3.22_whale1
+
+    ## Security Benefits
+    - Latest security patches applied
+    - Vulnerability fixes included
+    - Supply chain integrity maintained
+    - Reproducible builds preserved
+
+    ## DHI Golden Images
+    These images are part of our DHI (Docker Hardened Images) golden image strategy, providing:
+    - Pre-hardened base configurations
+    - Reduced attack surface
+    - Enterprise security standards
+    - Automated security updates
+
+stages:
+  - verify
+  - update
+  - notify
+
+# ──────────────────────────────────────────────────────────────
+# Stage 1: Verify DHI Image Access
+# ──────────────────────────────────────────────────────────────
+verify-dhi-access:
+  stage: verify
+  image: docker:27
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - echo "Testing access to DHI base images..."
+
+    # Login to Docker Hub
+    - echo "$DOCKER_HUB_TOKEN" | docker login docker.io --username "$DOCKER_HUB_USERNAME" --password-stdin
+
+    # Verify build image access
+    - |
+      if docker manifest inspect "$DHI_BUILD_IMAGE" >/dev/null 2>&1; then
+        echo "Build image access verified: $DHI_BUILD_IMAGE"
+      else
+        echo "Cannot access build image - check authentication"
+        echo "Image: $DHI_BUILD_IMAGE"
+        exit 1
+      fi
+
+    # Verify runtime image access
+    - |
+      if docker manifest inspect "$DHI_RUNTIME_IMAGE" >/dev/null 2>&1; then
+        echo "Runtime image access verified: $DHI_RUNTIME_IMAGE"
+      else
+        echo "Cannot access runtime image - check authentication"
+        echo "Image: $DHI_RUNTIME_IMAGE"
+        exit 1
+      fi
+
+    - echo "All DHI image access checks passed"
+  tags:
+    - docker
+
+# ──────────────────────────────────────────────────────────────
+# Stage 2: Update DHI Base Image Digests
+# ──────────────────────────────────────────────────────────────
+update-dhi-digests:
+  stage: update
+  image: docker:27
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+    GIT_STRATEGY: clone
+  needs:
+    - verify-dhi-access
+  before_script:
+    - apk add --no-cache git curl jq bash
+
+    # Configure Git identity for commits
+    - git config --global user.email "dhi-digestabot@gitlab-ci"
+    - git config --global user.name "DHI Digestabot [bot]"
+
+    # Configure git to use GITLAB_TOKEN for pushing
+    - git remote set-url origin "https://gitlab-ci-token:${GITLAB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+
+    # Login to Docker Hub for manifest inspection
+    - echo "$DOCKER_HUB_TOKEN" | docker login docker.io --username "$DOCKER_HUB_USERNAME" --password-stdin
+
+  script:
+    - echo "Fetching current DHI image digests..."
+
+    # Fetch current digest for build image
+    - |
+      BUILD_DIGEST=$(docker manifest inspect "$DHI_BUILD_IMAGE" \
+        --verbose 2>/dev/null \
+        | jq -r 'if type == "array" then .[0].OCIManifest.config.digest // .[0].SchemaV2Manifest.config.digest else .config.digest end' \
+        2>/dev/null || \
+        docker buildx imagetools inspect "$DHI_BUILD_IMAGE" --format '{{json .Manifest}}' \
+        | jq -r '.digest')
+      echo "Build image digest: $BUILD_DIGEST"
+      echo "BUILD_DIGEST=$BUILD_DIGEST" > digests.env
+
+    # Fetch current digest for runtime image
+    - |
+      RUNTIME_DIGEST=$(docker manifest inspect "$DHI_RUNTIME_IMAGE" \
+        --verbose 2>/dev/null \
+        | jq -r 'if type == "array" then .[0].OCIManifest.config.digest // .[0].SchemaV2Manifest.config.digest else .config.digest end' \
+        2>/dev/null || \
+        docker buildx imagetools inspect "$DHI_RUNTIME_IMAGE" --format '{{json .Manifest}}' \
+        | jq -r '.digest')
+      echo "Runtime image digest: $RUNTIME_DIGEST"
+      echo "RUNTIME_DIGEST=$RUNTIME_DIGEST" >> digests.env
+
+    # Source the digests
+    - source digests.env
+
+    # Extract tag portion of image references for sed replacement
+    - BUILD_IMAGE_TAG=$(echo "$DHI_BUILD_IMAGE" | sed 's|docker.io/||')
+    - RUNTIME_IMAGE_TAG=$(echo "$DHI_RUNTIME_IMAGE" | sed 's|docker.io/||')
+
+    # Checkout or create the update branch
+    - |
+      git fetch origin "$UPDATE_BRANCH" 2>/dev/null || true
+      if git show-ref --verify --quiet "refs/remotes/origin/$UPDATE_BRANCH"; then
+        git checkout "$UPDATE_BRANCH"
+        git reset --hard "origin/$CI_DEFAULT_BRANCH"
+      else
+        git checkout -b "$UPDATE_BRANCH"
+      fi
+
+    # Update digest pins in Dockerfile
+    - |
+      if [ -n "$BUILD_DIGEST" ] && [ "$BUILD_DIGEST" != "null" ]; then
+        echo "Updating build image digest in Dockerfile..."
+        sed -i "s|FROM ${BUILD_IMAGE_TAG}@sha256:[a-f0-9]*|FROM ${BUILD_IMAGE_TAG}@${BUILD_DIGEST}|g" Dockerfile || true
+        sed -i "s|FROM ${BUILD_IMAGE_TAG}@sha256:[a-f0-9]*|FROM ${BUILD_IMAGE_TAG}@${BUILD_DIGEST}|g" DockerfileNoDHI || true
+      fi
+
+    - |
+      if [ -n "$RUNTIME_DIGEST" ] && [ "$RUNTIME_DIGEST" != "null" ]; then
+        echo "Updating runtime image digest in Dockerfile..."
+        sed -i "s|FROM ${RUNTIME_IMAGE_TAG}@sha256:[a-f0-9]*|FROM ${RUNTIME_IMAGE_TAG}@${RUNTIME_DIGEST}|g" Dockerfile || true
+        sed -i "s|FROM ${RUNTIME_IMAGE_TAG}@sha256:[a-f0-9]*|FROM ${RUNTIME_IMAGE_TAG}@${RUNTIME_DIGEST}|g" DockerfileNoDHI || true
+      fi
+
+    # Also update digest references in the workflow files themselves
+    - |
+      if [ -n "$BUILD_DIGEST" ] && [ "$BUILD_DIGEST" != "null" ]; then
+        find .gitlab -name "*.yml" -exec \
+          sed -i "s|${BUILD_IMAGE_TAG}@sha256:[a-f0-9]*|${BUILD_IMAGE_TAG}@${BUILD_DIGEST}|g" {} \; 2>/dev/null || true
+      fi
+      if [ -n "$RUNTIME_DIGEST" ] && [ "$RUNTIME_DIGEST" != "null" ]; then
+        find .gitlab -name "*.yml" -exec \
+          sed -i "s|${RUNTIME_IMAGE_TAG}@sha256:[a-f0-9]*|${RUNTIME_IMAGE_TAG}@${RUNTIME_DIGEST}|g" {} \; 2>/dev/null || true
+      fi
+
+    # Check if there are actual changes
+    - |
+      if git diff --quiet; then
+        echo "No digest changes detected - DHI images are already up to date"
+        echo "CHANGES_DETECTED=false" >> digests.env
+      else
+        echo "CHANGES_DETECTED=true" >> digests.env
+        echo "Digest changes detected:"
+        git diff --stat
+      fi
+
+    - source digests.env
+
+    # Commit and push changes if any
+    - |
+      if [ "$CHANGES_DETECTED" = "true" ]; then
+        git add Dockerfile DockerfileNoDHI .gitlab/ || true
+        git commit -m "Update DHI base image digests
+
+        Updated base image digests to latest secure versions:
+        - Build stage: ${BUILD_IMAGE_TAG}@${BUILD_DIGEST}
+        - Runtime stage: ${RUNTIME_IMAGE_TAG}@${RUNTIME_DIGEST}
+
+        Auto-generated by DHI Digestabot pipeline"
+
+        git push origin "$UPDATE_BRANCH" --force-with-lease || git push origin "$UPDATE_BRANCH" --force
+
+        echo "Changes pushed to branch: $UPDATE_BRANCH"
+      fi
+
+    # Create or update Merge Request via GitLab API
+    - |
+      if [ "$CHANGES_DETECTED" = "true" ]; then
+        echo "Creating/updating Merge Request..."
+
+        # Check if MR already exists for this branch
+        EXISTING_MR=$(curl -s \
+          --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+          "$CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests?source_branch=$UPDATE_BRANCH&state=opened" \
+          | jq '.[0].iid // empty')
+
+        if [ -n "$EXISTING_MR" ]; then
+          echo "Updating existing MR #$EXISTING_MR"
+          MR_RESPONSE=$(curl -s --request PUT \
+            --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data "{
+              \"title\": \"$MR_TITLE\",
+              \"description\": \"$MR_DESCRIPTION\",
+              \"labels\": \"dependencies,security,dhi-images\"
+            }" \
+            "$CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests/$EXISTING_MR")
+          MR_URL=$(echo "$MR_RESPONSE" | jq -r '.web_url')
+          MR_IID=$(echo "$MR_RESPONSE" | jq -r '.iid')
+        else
+          echo "Creating new MR"
+          MR_RESPONSE=$(curl -s --request POST \
+            --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data "{
+              \"source_branch\": \"$UPDATE_BRANCH\",
+              \"target_branch\": \"$CI_DEFAULT_BRANCH\",
+              \"title\": \"$MR_TITLE\",
+              \"description\": \"$MR_DESCRIPTION\",
+              \"labels\": \"dependencies,security,dhi-images\",
+              \"remove_source_branch\": false
+            }" \
+            "$CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests")
+          MR_URL=$(echo "$MR_RESPONSE" | jq -r '.web_url')
+          MR_IID=$(echo "$MR_RESPONSE" | jq -r '.iid')
+        fi
+
+        echo "MR_URL=$MR_URL" >> digests.env
+        echo "MR_IID=$MR_IID" >> digests.env
+        echo "Merge Request: $MR_URL"
+      fi
+
+  artifacts:
+    reports:
+      dotenv: digests.env
+    paths:
+      - digests.env
+    expire_in: 1 day
+  tags:
+    - docker
+
+# ──────────────────────────────────────────────────────────────
+# Stage 3: Pipeline Summary
+# ──────────────────────────────────────────────────────────────
+summary:
+  stage: notify
+  image: alpine:latest
+  needs:
+    - update-dhi-digests
+  before_script:
+    - apk add --no-cache bash
+  script:
+    - |
+      echo "## DHI Base Image Update Summary"
+      echo ""
+      if [ "${CHANGES_DETECTED:-false}" = "true" ]; then
+        echo "A merge request has been created to update the DHI base image digests."
+        echo "Merge Request: ${MR_URL:-N/A}"
+        echo "MR Number: #${MR_IID:-N/A}"
+        echo ""
+        echo "### Images Currently Tracked:"
+        echo "- Build Stage:   demonstrationorg/dhi-temurin:21-jdk-alpine3.21-dev"
+        echo "                 Digest: ${BUILD_DIGEST:-unknown}"
+        echo "- Runtime Stage: demonstrationorg/dhi-temurin:21-alpine3.22_whale1"
+        echo "                 Digest: ${RUNTIME_DIGEST:-unknown}"
+      else
+        echo "No digest changes detected - DHI images are already up to date."
+        echo "- Build Stage:   demonstrationorg/dhi-temurin:21-jdk-alpine3.21-dev"
+        echo "- Runtime Stage: demonstrationorg/dhi-temurin:21-alpine3.22_whale1"
+      fi
+      echo ""
+      echo "### Security Benefits:"
+      echo "- Images pinned to specific digests for reproducible builds"
+      echo "- Automatic tracking of DHI security updates"
+      echo "- Complete audit trail of base image changes"
+      echo "- Supply chain integrity through cryptographic verification"
+      echo "- Shift-left security with proactive vulnerability management"
+      echo ""
+      echo "### DHI Golden Images Benefits:"
+      echo "- Pre-hardened container foundation"
+      echo "- Security patches applied by experts"
+      echo "- Reduced attack surface compared to standard images"
+      echo "- Compliance with security best practices"

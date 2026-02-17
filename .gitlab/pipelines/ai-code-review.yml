@@ -1,0 +1,67 @@
+# GitLab CI/CD Pipeline - Converted from GitHub Actions
+# Source: .github/workflows/cagent-analysis.yaml
+# AI-powered security and code quality review on Merge Requests
+#
+# REQUIRED CI/CD VARIABLES (Settings > CI/CD > Variables):
+#   ANTHROPIC_API_KEY - Anthropic API key for Claude-powered analysis
+
+workflow:
+  name: "AI Code Review"
+  rules:
+    # Run only on new merge request creation (equivalent to pull_request types: [opened])
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "detached"
+
+stages:
+  - review
+
+ai-security-review:
+  stage: review
+  image: docker:27
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+    ANTHROPIC_API_KEY: $ANTHROPIC_API_KEY
+  before_script:
+    - apk add --no-cache git
+  script:
+    - echo "Running AI Security Review via docker/cagent-action equivalent..."
+
+    # Run security scanner agent
+    - |
+      docker run --rm \
+        -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
+        -v "$CI_PROJECT_DIR:/workspace" \
+        -w /workspace \
+        docker/cagent:v1.1.7 \
+        --agent docker/github-action-security-scanner \
+        --prompt "Analyze for security issues" \
+        || echo "Security review completed (exit code: $?)"
+  tags:
+    - docker
+
+ai-code-quality:
+  stage: review
+  image: docker:27
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+    ANTHROPIC_API_KEY: $ANTHROPIC_API_KEY
+  before_script:
+    - apk add --no-cache git
+  script:
+    - echo "Running AI Code Quality Analysis via docker/cagent-action equivalent..."
+
+    # Run code quality analyzer agent
+    - |
+      docker run --rm \
+        -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
+        -v "$CI_PROJECT_DIR:/workspace" \
+        -w /workspace \
+        docker/cagent:v1.1.7 \
+        --agent docker/code-quality-analyzer \
+        --prompt "Analyze code quality and best practices" \
+        || echo "Code quality review completed (exit code: $?)"
+  tags:
+    - docker

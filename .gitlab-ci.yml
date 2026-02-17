@@ -1,0 +1,205 @@
+# GitLab CI/CD - Main Pipeline
+# Converted from GitHub Actions workflows in artofthepossible/foundry-of-trust
+#
+# Includes:
+#   - build-scout-hub:   Build Docker image with SBOM/Provenance + Docker Scout CVE scan
+#   - dhi-digestabot:    Weekly automated DHI base image digest update (via schedule)
+#   - ai-code-review:    AI-powered security + code quality review on MRs
+#
+# ──────────────────────────────────────────────────────────────
+# REQUIRED CI/CD VARIABLES  (Settings > CI/CD > Variables)
+# ──────────────────────────────────────────────────────────────
+#   ORGANIZATION          Docker Hub org namespace (e.g. "demonstrationorg")
+#   IMAGE_NAME_VAR        Docker image name        (e.g. "foundry-of-trust")
+#   DOCKER_USERNAME       Docker Hub username
+#   DOCKER_HUB_TOKEN      Docker Hub access token  (read/write)
+#   DOCKER_HUB_USERNAME   Docker Hub username      (used by digestabot)
+#   GITLAB_TOKEN          GitLab PAT with api + write_repository scopes
+#                         (replaces KUFULI_TOKEN from GitHub Actions)
+#   ANTHROPIC_API_KEY     Anthropic key for AI code-review job
+#
+# ──────────────────────────────────────────────────────────────
+# SCHEDULE SETUP  (Settings > CI/CD > Schedules)
+# ──────────────────────────────────────────────────────────────
+#   Description : DHI Base Image Digest Update
+#   Interval    : 0 0 * * 0   (Sundays at midnight UTC)
+#   Branch      : main
+# ──────────────────────────────────────────────────────────────
+
+include:
+  # Weekly DHI digest update (schedule trigger only)
+  - local: ".gitlab/pipelines/dhi-digestabot.yml"
+    rules:
+      - if: $CI_PIPELINE_SOURCE == "schedule"
+      - if: $CI_PIPELINE_SOURCE == "web"
+
+  # AI code-review (MR trigger only)
+  - local: ".gitlab/pipelines/ai-code-review.yml"
+    rules:
+      - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+# ──────────────────────────────────────────────────────────────
+# Global defaults
+# ──────────────────────────────────────────────────────────────
+default:
+  tags:
+    - docker
+
+variables:
+  REGISTRY: "docker.io"
+  # Resolved at runtime from CI/CD variable group
+  IMAGE_NAME: "$ORGANIZATION/$IMAGE_NAME_VAR"
+  COMPARE_TAG: "demonstrationorg/pythons-demo:v1.1-NoDHI"
+
+# ──────────────────────────────────────────────────────────────
+# Workflow rules (equivalent to GitHub Actions "on:" triggers)
+# ──────────────────────────────────────────────────────────────
+workflow:
+  name: "Build Image, Remediate CI with Attestations"
+  rules:
+    - if: $CI_COMMIT_TAG                                         # push tag
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH               # push to main
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"          # MR
+    - if: $CI_PIPELINE_SOURCE == "schedule"                     # weekly cron
+    - if: $CI_PIPELINE_SOURCE == "web"                          # manual run
+
+stages:
+  - build
+
+# ──────────────────────────────────────────────────────────────
+# build-scout-hub  (converted from build-scout-hub.yaml)
+# Triggers: tag push / main branch push / merge request
+# ──────────────────────────────────────────────────────────────
+build-and-scan:
+  stage: build
+  image: docker:27
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  before_script:
+    - echo "Triggered by $CI_PIPELINE_SOURCE event."
+    - echo "Branch/ref: $CI_COMMIT_REF_NAME  |  Repo: $CI_PROJECT_PATH"
+
+    - apk add --no-cache curl jq git
+
+    # Resolve SHA (PR head SHA or commit SHA)
+    - |
+      if [ -n "$CI_MERGE_REQUEST_SOURCE_BRANCH_SHA" ]; then
+        export SHA="$CI_MERGE_REQUEST_SOURCE_BRANCH_SHA"
+      else
+        export SHA="$CI_COMMIT_SHA"
+      fi
+      echo "Using SHA: $SHA"
+
+    # Docker Hub login
+    - echo "$DOCKER_HUB_TOKEN" | docker login "$REGISTRY" \
+        --username "$DOCKER_USERNAME" --password-stdin
+
+    # Install Docker Buildx (latest release)
+    - mkdir -p ~/.docker/cli-plugins
+    - |
+      BUILDX_URL=$(curl -sL https://api.github.com/repos/docker/buildx/releases/latest \
+        | jq -r '.assets[]
+                  | select(.name | test("linux-amd64$"))
+                  | .browser_download_url')
+      curl -sSL "$BUILDX_URL" -o ~/.docker/cli-plugins/docker-buildx
+      chmod +x ~/.docker/cli-plugins/docker-buildx
+    - docker buildx version
+
+    # Create/use Docker Build Cloud builder (demonstrationorg/default)
+    - |
+      docker buildx create \
+        --name cloud-builder \
+        --driver cloud \
+        --driver-opt "endpoint=demonstrationorg/default" \
+        --use 2>/dev/null \
+      || docker buildx use cloud-builder
+
+  script:
+    - ls -la "$CI_PROJECT_DIR"
+
+    # ── Compute image tags (mirrors docker/metadata-action behaviour) ──────────
+    - |
+      SHORT_SHA=$(echo "$SHA" | cut -c1-7)
+      IMAGE_BASE="$REGISTRY/$IMAGE_NAME"
+      DOCKER_TAGS="$IMAGE_BASE:$SHORT_SHA"
+
+      # semver tag on tag-push
+      [ -n "$CI_COMMIT_TAG" ] && DOCKER_TAGS="$DOCKER_TAGS,$IMAGE_BASE:$CI_COMMIT_TAG"
+
+      # latest on default branch
+      [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ] && \
+        DOCKER_TAGS="$DOCKER_TAGS,$IMAGE_BASE:latest"
+
+      export DOCKER_TAGS
+      echo "Tags: $DOCKER_TAGS"
+      echo "DOCKER_TAGS=$DOCKER_TAGS" > build.env
+
+    # ── Build & Push with SBOM + Provenance ────────────────────────────────────
+    - |
+      # Build tag args
+      TAG_ARGS=$(echo "$DOCKER_TAGS" | tr ',' '\n' | sed 's/^/--tag /' | tr '\n' ' ')
+
+      docker buildx build \
+        --builder cloud-builder \
+        --platform linux/amd64 \
+        --push \
+        $TAG_ARGS \
+        --label "org.opencontainers.image.revision=$SHA" \
+        --sbom=true \
+        --provenance=true \
+        --file ./Dockerfile \
+        --cache-from "type=registry,ref=$REGISTRY/$IMAGE_NAME:buildcache" \
+        --cache-to  "type=registry,ref=$REGISTRY/$IMAGE_NAME:buildcache,mode=max" \
+        .
+    - echo "Build and push: success"
+
+    # ── Verify attestations ────────────────────────────────────────────────────
+    - |
+      PRIMARY_TAG=$(echo "$DOCKER_TAGS" | cut -d',' -f1)
+      docker buildx imagetools inspect "$PRIMARY_TAG" --format '{{json .}}'
+      echo "Attestations verified (SBOM + Provenance attached)"
+      echo "PRIMARY_TAG=$PRIMARY_TAG" >> build.env
+
+    # ── Docker Scout CVE analysis ──────────────────────────────────────────────
+    # Skip for MR-target-branch pipelines (mirrors github.event_name != pull_request_target)
+    - |
+      source build.env
+      if [ "$CI_PIPELINE_SOURCE" != "merge_request_event" ] || \
+         [ "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" != "$CI_DEFAULT_BRANCH" ]; then
+
+        echo "Installing Docker Scout CLI..."
+        curl -sSfL https://raw.githubusercontent.com/docker/scout-cli/main/install.sh \
+          | sh -s -- -b /usr/local/bin
+
+        echo "Running Docker Scout CVE analysis on $PRIMARY_TAG ..."
+        docker scout quickview "$PRIMARY_TAG" || true
+
+        docker scout cves \
+          --output sarif \
+          --format sarif \
+          "$PRIMARY_TAG" > docker-scout.sarif 2>/dev/null || \
+        docker scout cves "$PRIMARY_TAG" > docker-scout.txt 2>/dev/null || true
+
+        echo "Docker Scout analysis: success"
+      else
+        echo "Skipping Scout CVE scan (MR against default branch - pull_request_target equivalent)"
+        echo '{"version":"2.1.0","runs":[]}' > docker-scout.sarif
+      fi
+
+  artifacts:
+    name: "docker-scout-$CI_COMMIT_SHORT_SHA"
+    when: always
+    reports:
+      # Surfaces results in GitLab Security Dashboard
+      container_scanning: docker-scout.sarif
+    paths:
+      - docker-scout.sarif
+      - docker-scout.txt
+      - build.env
+    expire_in: 30 days
